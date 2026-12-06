@@ -452,7 +452,6 @@ def build_combined_workbook(uploads, status=None):
             ws = source[sheet_name]
             offset = int(kind == "WFP")
             width = ws.max_column + offset
-            widest = max(widest, width)
             first = _first_data_row(ws)
             footer = _last_data_row(ws, first, width)
             if footer <= first:
@@ -466,6 +465,10 @@ def build_combined_workbook(uploads, status=None):
             cached = _cached_formula_values(data, ws, last, offset)
             if kind == "WFP":
                 _insert_wfp_column_a(ws, None, first, footer)
+                # WFP columns after total diesel and petrol are per-station breakdowns.
+                width = min(width, 5)
+
+            widest = max(widest, width)
 
             style_map = {}
             block_start = next_row
@@ -3151,6 +3154,10 @@ def apply_approval_status(wb, approval_index, prefixes, include_match_details=Fa
     add_status_dashboard_sheet(wb, ws, header_row=header_row)
 
     # Remove internal helper columns from the final Distribution Summary.
+    # Release the category merges before their column shifts. Final styling rebuilds them.
+    category_col = _find_header_col_exact(ws, "Total Sum Per Category", header_row)
+    if category_col is not None:
+        _safe_unmerge_intersecting_columns(ws, [category_col])
     _delete_columns_by_headers(
         ws,
         header_row,
