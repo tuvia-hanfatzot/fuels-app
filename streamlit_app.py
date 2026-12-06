@@ -1837,7 +1837,7 @@ NAME_REPLACEMENTS = {
 }
 
 
-def norm_text(value, prefixes=None) -> str:
+def norm_text(value, prefixes=None, *, keep_parentheses=False) -> str:
     """Normalise names while ignoring cleaner-added category prefixes."""
     if value is None:
         return ""
@@ -1848,7 +1848,8 @@ def norm_text(value, prefixes=None) -> str:
     s = s.replace("&", " AND ")
 
     # Usually acronyms in brackets differ between files; remove them to match the full name.
-    s = re.sub(r"\([^)]*\)", " ", s)
+    if not keep_parentheses:
+        s = re.sub(r"\([^)]*\)", " ", s)
     s = re.sub(r"[^A-Z0-9א-ת]+", " ", s)
     s = re.sub(r"\s+", " ", s).strip()
 
@@ -1867,40 +1868,6 @@ def compact_key(*parts, prefixes=None) -> str:
 def clean_header(value) -> str:
     return norm_text(value).replace(" ", "")
 
-
-def best_fuzzy_match(query_key: str, choices: list[str]):
-    """Keep the original five-candidate shortlist, score and threshold."""
-    if not query_key or not choices:
-        return None, 0.0
-
-    shortlist = get_close_matches(
-        query_key,
-        choices,
-        n=5,
-        cutoff=0.50,
-    )
-
-    if not shortlist:
-        return None, 0.0
-
-    best_key = None
-    best_score = 0.0
-
-    for choice in shortlist:
-        score = SequenceMatcher(
-            None,
-            query_key,
-            choice,
-        ).ratio()
-
-        if score > best_score:
-            best_score = score
-            best_key = choice
-
-    if best_score >= FUZZY_THRESHOLD:
-        return best_key, best_score
-
-    return None, best_score
 
 
 def get_sheet_by_names(wb, possible_names):
@@ -2073,7 +2040,7 @@ def read_approval_rows(approval_file):
 def build_approval_index(approval_file):
     rows, prefixes = read_approval_rows(approval_file)
     rules = frozenset(prefixes)
-    index = {org: {"exact": {}, "choices": [], "fuzzy_cache": {}} for org in APPROVAL_SHEETS}
+    index = {org: {"pairs": {}, "exact": {}, "choices": [], "fuzzy_cache": {}} for org in APPROVAL_SHEETS}
     for row in rows:
         org = row["Source Org"]
         cluster = norm_text(row["Approved Cluster/Intervention"], rules)
@@ -2083,9 +2050,14 @@ def build_approval_index(approval_file):
             keys = {_join_key(agency, desc), agency, desc, _join_key(cluster, agency), _join_key(cluster, agency, desc)}
         else:
             keys = {_join_key(cluster, desc), desc, cluster}
+        owner = row["Approved Agency"] if org == "UNOPS" else row["Approved Cluster/Intervention"]
+        pair = (norm_text(owner, rules, keep_parentheses=True),
+                norm_text(row["Approved Description"], rules, keep_parentheses=True))
+        if all(pair):
+            index[org]["pairs"].setdefault(pair, []).append(row)
         for key in keys:
             if key:
-                index[org]["exact"].setdefault(key, row)
+                index[org]["exact"].setdefault(key, []).append(row)
     for group in index.values():
         group["choices"] = list(group["exact"])
     return index, prefixes, pd.DataFrame(rows)
@@ -2124,61 +2096,50 @@ def review_summary_row(cluster, agency, desc, approval_index, prefixes):
     agency_key = norm_text(agency, rules)
     desc_key = norm_text(desc, rules)
     full = _join_key(agency_key, desc_key)
+    pair = (norm_text(agency, rules, keep_parentheses=True),
+            norm_text(desc, rules, keep_parentheses=True))
+    matches = approval_index[org]["pairs"].get(pair, [])
+    match_type, score = "Exact", 1.0
     if org == "WFP":
         candidates = [full, desc_key, agency_key]
     else:
         cluster_key = norm_text(cluster, rules)
-        candidates = [full, agency_key, desc_key, _join_key(cluster_key, agency_key),
-                      _join_key(cluster_key, agency_key, desc_key)]
-    candidate_keys = list(dict.fromkeys(candidates))
+        candidates = [_join_key(cluster_key, agency_key, desc_key), full,
+                      _join_key(cluster_key, agency_key), agency_key, desc_key]
+    candidate_keys = list(dict.fromkeys(key for key in candidates if key))
+    if not matches:
+        for key in candidate_keys:
+            if key in exact:
+                matches = exact[key]
+                break
 
-    for key in candidate_keys:
-        if key and key in exact:
-            match = exact[key]
-            return {
-                "Detected Org": org,
-                "Review Status": match["Review Status"],
-                "Match Type": "Exact",
-                "Match Score": 1.0,
-                "Matched Cluster/Intervention": match["Approved Cluster/Intervention"],
-                "Matched Agency": match["Approved Agency"],
-                "Matched Description": match["Approved Description"],
-                "Approval Sheet Row": match["Approval Sheet Row"],
-            }
+    if not matches:
+        match_type, score = "Fuzzy", 0.0
+        for key in candidate_keys:
+            if key not in fuzzy_cache:
+                fuzzy_cache[key] = get_close_matches(key, choices, n=max(1, len(choices)),
+                                                     cutoff=FUZZY_THRESHOLD)
+            for candidate in fuzzy_cache[key]:
+                matches.extend(exact[candidate])
+                score = max(score, SequenceMatcher(None, candidate, key).ratio())
 
-    # Fuzzy match using all candidate keys. This handles small typos and non-exact formats.
-    best_key = None
-    best_score = 0.0
-    for query_key in candidate_keys:
-        if not query_key:
-            continue
-
-        cached = fuzzy_cache.get(query_key)
-
-        if cached is None:
-            cached = best_fuzzy_match(
-                query_key,
-                choices,
-            )
-            fuzzy_cache[query_key] = cached
-
-        fuzzy_key, score = cached
-
-        if score > best_score:
-            best_score = score
-            best_key = fuzzy_key
-
-    if best_key:
-        match = exact[best_key]
+    if matches:
+        # Prefer the original cluster when the same agency operates in several sectors.
+        contextual = [row for row in matches
+                      if norm_text(row["Approved Cluster/Intervention"], rules) == norm_text(cluster, rules)]
+        matches = contextual or matches
+        statuses = {row["Review Status"] for row in matches}
+        agreed = len(statuses) == 1
+        source = matches[0] if agreed and len({row["Approval Sheet Row"] for row in matches}) == 1 else {}
         return {
             "Detected Org": org,
-            "Review Status": match["Review Status"],
-            "Match Type": "Fuzzy",
-            "Match Score": round(best_score, 3),
-            "Matched Cluster/Intervention": match["Approved Cluster/Intervention"],
-            "Matched Agency": match["Approved Agency"],
-            "Matched Description": match["Approved Description"],
-            "Approval Sheet Row": match["Approval Sheet Row"],
+            "Review Status": next(iter(statuses)) if agreed else "נדרשת בדיקה",
+            "Match Type": match_type if agreed else "Ambiguous",
+            "Match Score": round(score, 3),
+            "Matched Cluster/Intervention": source.get("Approved Cluster/Intervention"),
+            "Matched Agency": source.get("Approved Agency"),
+            "Matched Description": source.get("Approved Description"),
+            "Approval Sheet Row": source.get("Approval Sheet Row"),
         }
 
     no_match_status = UNKNOWN_ENTITIES_STATUS if norm_text(cluster) == "INGOS" else "Not Found"
@@ -2187,7 +2148,7 @@ def review_summary_row(cluster, agency, desc, approval_index, prefixes):
         "Detected Org": org,
         "Review Status": no_match_status,
         "Match Type": "No Match",
-        "Match Score": round(best_score, 3),
+        "Match Score": 0.0,
         "Matched Cluster/Intervention": None,
         "Matched Agency": None,
         "Matched Description": None,
@@ -2551,6 +2512,11 @@ def _dashboard_category(cluster, agency, status):
         return "wash_unassigned"
     if "מאפיות" in s:
         return "wfp_bakeries"
+
+    if s == "נדרשת בדיקה":
+        return "unclassified"
+    if s == "ארגונים שותפים":
+        return "wfp_partners"
 
     # WFP-specific grouping.
     if c == "WFP":
